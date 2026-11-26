@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android" android:drawable="@drawable/m_rent_splash_art">
+  <target android:name="roof_reveal" android:animation="@animator/m_rent_trace_roof"/>
+  <target android:name="brush_reveal" android:animation="@animator/m_rent_trace_brush"/>
+  <target android:name="mark_reveal" android:animation="@animator/m_rent_trace_mark"/>
+  <target android:name="windows_reveal" android:animation="@animator/m_rent_trace_windows"/>
+</animated-vector>

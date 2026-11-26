@@ -5,21 +5,43 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Rent Billing App</title>
     <link rel="stylesheet" href="styles.css" />
+    <link rel="preload" href="startup-intro.webp" as="image" media="(prefers-reduced-motion: no-preference)" />
   </head>
   <body>
+    <dialog id="startupIntro" class="startup-intro" aria-label="Rent Billing intro">
+      <img id="startupAnimation" width="480" height="480" alt="" />
+    </dialog>
+    <script>
+      (() => {
+        const intro = document.getElementById("startupIntro");
+        if (window.RentBillingNativeStartup?.isHandled() || !intro.showModal ||
+            window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          return;
+        }
+
+        const animation = document.getElementById("startupAnimation");
+        const closeIntro = () => {
+          if (intro.open) intro.close();
+        };
+        let timeout = setTimeout(closeIntro, 6500);
+
+        intro.addEventListener("close", () => clearTimeout(timeout), { once: true });
+        animation.addEventListener("load", () => {
+          if (!intro.open) return;
+          clearTimeout(timeout);
+          timeout = setTimeout(closeIntro, 5000);
+        }, { once: true });
+        animation.addEventListener("error", closeIntro, { once: true });
+
+        intro.showModal();
+        animation.src = "startup-intro.webp";
+      })();
+    </script>
+
     <main class="app-shell">
       <header class="app-header">
         <div class="brand">
-          <svg class="brand-logo" viewBox="0 0 220 220" aria-hidden="true" focusable="false">
-            <ellipse cx="152" cy="40" rx="20" ry="14" fill="none" stroke="#111" stroke-width="7" transform="rotate(28 152 40)"></ellipse>
-            <rect x="45" y="45" width="130" height="130" rx="26" fill="#0075be" transform="rotate(45 110 110)"></rect>
-            <circle cx="152" cy="66" r="8.5" fill="#fff"></circle>
-            <g transform="translate(55,74) scale(0.85)">
-              <path d="M62 6 L114 50 L98 50 L98 104 L76 104 L76 76 L54 76 L54 104 L30 104 L30 50 L14 50 Z" fill="#fff"></path>
-              <rect x="52" y="32" width="10" height="10" fill="#0075be"></rect>
-              <rect x="66" y="32" width="10" height="10" fill="#0075be"></rect>
-            </g>
-          </svg>
+          <img class="brand-logo" src="brand-logo.webp" width="56" height="56" alt="" />
           <div>
             <p class="eyebrow">Rent Billing</p>
             <h1>Invoice Builder</h1>
@@ -64,23 +86,36 @@ NEAR HARI MANDIR, DUDHNOI,
 GOALPARA, ASSAM-783124</textarea>
         </label>
 
-        <div class="control-grid">
-          <label class="full-width-field">
-            <span class="field-label-row">
-              Current reading
-              <button id="currentImageBtn" class="secondary-btn add-photo-btn" type="button">Add photo</button>
-            </span>
+        <div class="meter-pair">
+          <label>
+            Current reading
             <input id="currentReading" type="number" value="190" placeholder="Current reading" />
+          </label>
+          <label>
+            Current meter date
+            <input id="currentDate" value="1st September 2026" placeholder="Current meter date" />
+          </label>
+          <div class="meter-photo">
+            <button id="currentImageBtn" class="secondary-btn add-photo-btn" type="button" aria-label="Add photo for current reading">Add photo</button>
             <span id="currentReadingOcrStatus" class="ocr-status" role="status"></span>
-          </label>
-          <label class="full-width-field">
-            <span class="field-label-row">
-              Previous reading
-              <button id="previousImageBtn" class="secondary-btn add-photo-btn" type="button">Add photo</button>
-            </span>
+          </div>
+        </div>
+        <div class="meter-pair">
+          <label>
+            Previous reading
             <input id="previousReading" type="number" value="142" placeholder="Previous reading" />
-            <span id="previousReadingOcrStatus" class="ocr-status" role="status"></span>
           </label>
+          <label>
+            Previous meter date
+            <input id="previousDate" value="30 June 2026" placeholder="Previous meter date" />
+          </label>
+          <div class="meter-photo">
+            <button id="previousImageBtn" class="secondary-btn add-photo-btn" type="button" aria-label="Add photo for previous reading">Add photo</button>
+            <span id="previousReadingOcrStatus" class="ocr-status" role="status"></span>
+          </div>
+        </div>
+
+        <div class="control-grid">
           <label>
             Rate per unit
             <input id="rate" type="number" value="6" placeholder="Rate per unit" />
@@ -109,17 +144,6 @@ GOALPARA, ASSAM-783124</textarea>
           <input id="otherChargesReason" placeholder="Other charges reason" />
         </label>
 
-        <div class="control-grid">
-          <label>
-            Current meter date
-            <input id="currentDate" value="1st September 2026" placeholder="Current meter date" />
-          </label>
-          <label>
-            Previous meter date
-            <input id="previousDate" value="30 June 2026" placeholder="Previous meter date" />
-          </label>
-        </div>
-
         <div class="uploads">
           <div class="upload-row">
             <span class="upload-label">Payment QR image</span>
@@ -133,7 +157,7 @@ GOALPARA, ASSAM-783124</textarea>
         </div>
 
         <div class="control-footer">
-          <button id="printBtn" class="primary-btn" type="button">Preview PDF</button>
+          <button id="printBtn" class="primary-btn" type="button">Preview invoice</button>
         </div>
       </section>
 
@@ -141,16 +165,7 @@ GOALPARA, ASSAM-783124</textarea>
         <article id="invoice" class="invoice">
           <header class="invoice-top">
             <div class="invoice-logo-badge">
-              <svg viewBox="0 0 220 220" aria-hidden="true" focusable="false">
-                <ellipse cx="152" cy="40" rx="20" ry="14" fill="none" stroke="#111" stroke-width="7" transform="rotate(28 152 40)"></ellipse>
-                <rect x="45" y="45" width="130" height="130" rx="26" fill="#0075be" transform="rotate(45 110 110)"></rect>
-                <circle cx="152" cy="66" r="8.5" fill="#fff"></circle>
-                <g transform="translate(55,74) scale(0.85)">
-                  <path d="M62 6 L114 50 L98 50 L98 104 L76 104 L76 76 L54 76 L54 104 L30 104 L30 50 L14 50 Z" fill="#fff"></path>
-                  <rect x="52" y="32" width="10" height="10" fill="#0075be"></rect>
-                  <rect x="66" y="32" width="10" height="10" fill="#0075be"></rect>
-                </g>
-              </svg>
+              <img src="brand-logo.webp" width="136" height="136" alt="" />
             </div>
             <div class="invoice-title">
               <div class="invoice-title-inner" data-highlight="title">
@@ -170,17 +185,19 @@ GOALPARA, ASSAM-783124</textarea>
           <section class="photo-address-row">
             <div class="meter-photos">
               <figure class="meter-card" data-highlight="photo-current">
+                <span class="invoice-border-tag">Current</span>
                 <div id="currentImagePreview" class="image-placeholder">Add current meter image</div>
                 <figcaption data-out="currentDate"></figcaption>
               </figure>
               <figure class="meter-card" data-highlight="photo-previous">
+                <span class="invoice-border-tag">Previous</span>
                 <div id="previousImagePreview" class="image-placeholder">Add previous meter image</div>
                 <figcaption data-out="previousDate"></figcaption>
               </figure>
             </div>
             <address data-highlight="address">
-              <strong>ADDRESS:</strong>
-              <span data-out="address"></span>
+              <span class="invoice-border-tag">Address</span>
+              <span class="invoice-address-text" data-out="address"></span>
             </address>
           </section>
 
@@ -242,18 +259,49 @@ GOALPARA, ASSAM-783124</textarea>
     <div id="pdfPreviewOverlay" class="pdf-preview-overlay" hidden>
       <div class="pdf-preview-panel">
         <div class="pdf-preview-header">
-          <span>Invoice preview</span>
+          <span class="invoice-preview-title" title="Invoice preview">Invoice preview</span>
+          <nav id="invoicePageControls" class="invoice-page-controls" aria-label="Invoice pages" hidden>
+            <button id="invoicePreviousPage" class="secondary-btn" type="button" aria-label="Previous page">‹</button>
+            <span id="invoicePageNumber" aria-live="polite"></span>
+            <button id="invoiceNextPage" class="secondary-btn" type="button" aria-label="Next page">›</button>
+          </nav>
           <button id="pdfPreviewClose" class="secondary-btn" type="button">Close</button>
         </div>
         <div class="pdf-preview-body">
-          <img id="pdfPreviewImage" alt="Generated invoice preview" />
+          <div id="invoicePreviewPage"></div>
+          <div id="invoiceAttachmentPage" class="invoice-attachment-page" hidden>
+            <p id="invoiceAttachmentPageStatus" role="status"></p>
+            <div id="invoiceAttachmentCanvas"></div>
+          </div>
         </div>
         <div class="pdf-preview-actions">
-          <button id="pdfPreviewPayBtn" class="secondary-btn pay-upi-btn" type="button">Pay via UPI</button>
-          <button id="pdfPreviewConfirm" class="primary-btn" type="button">Save / Share PDF</button>
+          <div class="invoice-payment-actions">
+            <button id="pdfPreviewPayBtn" class="secondary-btn" type="button">Pay via UPI</button>
+            <button id="invoiceAttachmentsButton" class="secondary-btn" type="button">Attach</button>
+          </div>
+          <div class="invoice-export-options" role="group" aria-label="Invoice file formats">
+            <button class="primary-btn" type="button" data-invoice-export="jpg">Share JPG</button>
+            <button class="primary-btn" type="button" data-invoice-export="pdf">Share PDF</button>
+            <button class="primary-btn" type="button" data-invoice-export="both">Share both</button>
+          </div>
+          <p id="invoiceExportStatus" class="invoice-export-status" role="status"></p>
+          <div id="invoiceDownloadLinks" class="invoice-download-links"></div>
         </div>
       </div>
     </div>
+
+    <dialog id="invoiceAttachmentsDialog" class="invoice-attachments-dialog" aria-labelledby="invoiceAttachmentsTitle">
+      <div class="pdf-preview-header">
+        <span id="invoiceAttachmentsTitle">Attachments</span>
+        <button id="invoiceAttachmentsDone" class="secondary-btn" type="button">Done</button>
+      </div>
+      <div class="invoice-attachments-body">
+        <ul id="invoiceAttachmentList" class="invoice-attachment-list"></ul>
+        <p id="invoiceAttachmentsStatus" class="invoice-export-status" role="status"></p>
+        <button id="invoiceAddFiles" class="primary-btn" type="button">Add files</button>
+        <input id="invoiceAttachmentInput" type="file" accept="application/pdf,.pdf,image/*" multiple hidden />
+      </div>
+    </dialog>
 
     <div id="imageSourceOverlay" class="pdf-preview-overlay" hidden>
       <div class="pdf-preview-panel image-source-panel">

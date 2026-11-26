@@ -1,5 +1,5 @@
 const esbuild = require("esbuild");
-const { copyFileSync, mkdirSync } = require("fs");
+const { copyFileSync, cpSync, mkdirSync } = require("fs");
 
 const watch = process.argv.includes("--watch");
 
@@ -10,6 +10,21 @@ mkdirSync("www/tesseract/lang-data", { recursive: true });
 mkdirSync("www/model/digit-classifier", { recursive: true });
 copyFileSync("src/index.html", "www/index.html");
 copyFileSync("src/styles.css", "www/styles.css");
+copyFileSync("src/brand-logo.webp", "www/brand-logo.webp");
+copyFileSync("src/startup-intro.webp", "www/startup-intro.webp");
+
+// Keep PDF attachments and rendering entirely on the device.
+const pdfAssets = "www/invoice-pdf";
+mkdirSync(pdfAssets, { recursive: true });
+for (const file of ["pdf.min.mjs", "pdf.worker.min.mjs"]) {
+  copyFileSync(`node_modules/pdfjs-dist/legacy/build/${file}`, `${pdfAssets}/${file}`);
+}
+for (const directory of ["cmaps", "iccs", "standard_fonts", "wasm"]) {
+  cpSync(`node_modules/pdfjs-dist/${directory}`, `${pdfAssets}/${directory}`, { recursive: true });
+}
+copyFileSync("node_modules/pdf-lib/dist/pdf-lib.esm.min.js", `${pdfAssets}/pdf-lib.mjs`);
+copyFileSync("node_modules/pdf-lib/LICENSE.md", `${pdfAssets}/pdf-lib-LICENSE.md`);
+copyFileSync("node_modules/pdfjs-dist/LICENSE", `${pdfAssets}/pdfjs-LICENSE`);
 copyFileSync(
   "node_modules/@fontsource/noto-sans-bengali/files/noto-sans-bengali-bengali-400-normal.woff2",
   "www/fonts/noto-sans-bengali-bengali-400-normal.woff2",

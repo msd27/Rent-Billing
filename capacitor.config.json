@@ -3,6 +3,7 @@
   "appName": "Rent Billing",
   "webDir": "www",
   "android": {
-    "allowMixedContent": false
+    "allowMixedContent": false,
+    "backgroundColor": "#F2EDE2"
   }
 }

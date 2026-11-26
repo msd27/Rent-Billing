@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<objectAnimator xmlns:android="http://schemas.android.com/apk/res/android" android:propertyName="pathData"
+    android:valueType="pathType" android:valueFrom="M62,107 L64,107 L66,117 L62,147 L67,178 L64,187 L62,187 Z" android:valueTo="M62,107 L179,107 L181,117 L177,147 L182,178 L179,187 L62,187 Z"
+    android:startOffset="520" android:duration="1050"
+    android:interpolator="@android:anim/decelerate_interpolator"/>

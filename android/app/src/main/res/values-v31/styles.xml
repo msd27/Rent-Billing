@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <integer name="system_splash_duration_ms">2650</integer>
+
+    <style name="AppTheme.NoActionBarLaunch" parent="AppTheme.NoActionBarLaunch.Base">
+        <item name="windowSplashScreenAnimatedIcon">@drawable/m_rent_splash_animation</item>
+        <item name="windowSplashScreenAnimationDuration">@integer/system_splash_duration_ms</item>
+    </style>
+</resources>

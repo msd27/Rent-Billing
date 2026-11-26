@@ -6,7 +6,14 @@ import { Share } from "@capacitor/share";
 import { createWorker, PSM, OEM } from "tesseract.js";
 import { jsPDF } from "jspdf";
 import html2canvas from "html2canvas";
+import {
+  appendInvoicePdfs,
+  getInvoiceAttachmentPage,
+  readInvoiceAttachment,
+  releaseInvoiceAttachment,
+} from "./invoice-attachments.js";
 import * as tf from "@tensorflow/tfjs";
+import { recognizeMeterStrokes, SEGMENT_PATTERNS } from "./meter-strokes.js";
 
 const fields = [
   "room",
@@ -249,6 +256,7 @@ const GREEN_MIN_AREA_FRACTION = 0.004;
 const GREEN_CROP_PADDING_X = 0.06;
 const GREEN_CROP_PADDING_Y = 0.15;
 const GREEN_CROP_UPSCALE = 3;
+const METER_OCR_MAX_IMAGE_SIDE = 1600;
 
 function isDisplayGreenRgb(r, g, b, minBrightness, minDominance) {
   return g > minBrightness && g - r > minDominance && g - b > minDominance;
@@ -444,6 +452,7 @@ function binarizeDisplayCanvas(canvas, region) {
   }
 
   ctx.putImageData(imageData, 0, 0);
+  return { luminances, width, height, darkIsForeground };
 }
 
 // Direct seven-segment decoding: classic OCR engines (both Tesseract's
@@ -455,21 +464,6 @@ function binarizeDisplayCanvas(canvas, region) {
 // step already produces a clean black-ink-on-white image, decoding the
 // seven segments directly (which segment shape has a digit lit) is both
 // more accurate and instant, with no model to load.
-const SEGMENT_PATTERNS = {
-  "1111110": "0",
-  "0110000": "1",
-  "1101101": "2",
-  "1111001": "3",
-  "0110011": "4",
-  "1011011": "5",
-  "1011111": "6",
-  "1110000": "7",
-  "1111111": "8",
-  "1111011": "9",
-};
-// Bit order for each pattern above: a (top), b (top-right), c (bottom-right),
-// d (bottom), e (bottom-left), f (top-left), g (middle).
-
 function segmentFraction(data, width, x0, y0, x1, y1) {
   x0 = Math.max(0, Math.round(x0));
   y0 = Math.max(0, Math.round(y0));
@@ -876,14 +870,9 @@ async function classifyDigitWithModel(model, canvas, box) {
   });
 }
 
-async function recognizeSevenSegmentReading(canvas, contentBox) {
-  const ctx = canvas.getContext("2d");
-  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const rawBox = contentBox ?? { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height };
-
-  const isBinarizedInk = (x, y) => imageData.data[(y * imageData.width + x) * 4] < 128;
-  const scanBox = peelBorderFrame(rawBox, isBinarizedInk);
-  const erodedInk = makeErodedInk(imageData, scanBox, isBinarizedInk, EROSION_RADIUS);
+function findMeterDigitBoxes(imageData, contentBox, isInk) {
+  const scanBox = peelBorderFrame(contentBox, isInk);
+  const erodedInk = makeErodedInk(imageData, scanBox, isInk, EROSION_RADIUS);
   const erodedComponents = findInkComponents(imageData, scanBox, erodedInk);
   // A sparse, spread-out shape — e.g. a corner bracket or an L formed by a
   // side bar meeting a top trim strip, still present after erosion because
@@ -924,9 +913,53 @@ async function recognizeSevenSegmentReading(canvas, contentBox) {
     const area = (c.x1 - c.x0) * (c.y1 - c.y0);
     return area > 0 && c.count / area >= MIN_FILL_RATIO;
   });
-  const boxes = splitWideComponents(selectMainDigitComponents(compactMerged));
+  return splitWideComponents(selectMainDigitComponents(compactMerged));
+}
 
-  if (boxes.length < 2 || boxes.length > 6) {
+function makeLocalContrastInk({ luminances, width, height, darkIsForeground }, box) {
+  const flank = Math.max(2, Math.round((box.y1 - box.y0) * 0.045));
+  const rowOffset = flank * width;
+  const polarity = darkIsForeground ? 1 : -1;
+  const minContrast = 10;
+
+  // Keep a pixel if it is part of a stroke across either axis. Comparing
+  // both flanks suppresses smooth changes in the backlight across the row.
+  return (x, y) => {
+    const index = y * width + x;
+    const center = luminances[index];
+    const across = x >= flank && x + flank < width &&
+      polarity * (luminances[index - flank] - center) >= minContrast &&
+      polarity * (luminances[index + flank] - center) >= minContrast;
+    const down = y >= flank && y + flank < height &&
+      polarity * (luminances[index - rowOffset] - center) >= minContrast &&
+      polarity * (luminances[index + rowOffset] - center) >= minContrast;
+    return across || down;
+  };
+}
+
+async function recognizeSevenSegmentReading(canvas, contentBox, strokeImage) {
+  const ctx = canvas.getContext("2d");
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const rawBox = contentBox ?? { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height };
+  const isBinarizedInk = (x, y) => imageData.data[(y * imageData.width + x) * 4] < 128;
+  const boxes = findMeterDigitBoxes(imageData, rawBox, isBinarizedInk);
+  const hasDigitRow = boxes.length >= 2 && boxes.length <= 6;
+  const strokeReading = hasDigitRow ? recognizeMeterStrokes(strokeImage, boxes) : null;
+  if (strokeReading !== null) {
+    return strokeReading;
+  }
+
+  const isLocalInk = makeLocalContrastInk(strokeImage, rawBox);
+  const localBoxes = findMeterDigitBoxes(imageData, rawBox, isLocalInk);
+  const minLocalDigits = hasDigitRow ? boxes.length : 2;
+  if (localBoxes.length >= minLocalDigits && localBoxes.length <= 6) {
+    const localReading = recognizeMeterStrokes(strokeImage, localBoxes);
+    if (localReading !== null) {
+      return localReading;
+    }
+  }
+
+  if (!hasDigitRow) {
     return null;
   }
 
@@ -1115,7 +1148,7 @@ function loadImage(dataUrl) {
   });
 }
 
-async function cropToDisplayRegion(dataUrl) {
+async function readMeterDisplay(dataUrl) {
   let img;
   try {
     img = await loadImage(dataUrl);
@@ -1123,11 +1156,14 @@ async function cropToDisplayRegion(dataUrl) {
     return { dataUrl, cropped: false };
   }
 
+  // Keep the digit strokes on a comparable pixel scale for segmentation
+  // even when the camera supplies a much larger original.
+  const scale = Math.min(1, METER_OCR_MAX_IMAGE_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
   const canvas = document.createElement("canvas");
-  canvas.width = img.naturalWidth;
-  canvas.height = img.naturalHeight;
+  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
   const ctx = canvas.getContext("2d");
-  ctx.drawImage(img, 0, 0);
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
   let imageData;
   try {
@@ -1162,10 +1198,33 @@ async function cropToDisplayRegion(dataUrl) {
     }
   }
 
-  if (!region) {
-    return { dataUrl, cropped: false, tier: null };
+  const firstReading = region
+    ? await readMeterCrop(canvas, region, usedTierName)
+    : { dataUrl, cropped: false, tier: null, reading: null };
+  if (firstReading.reading !== null) {
+    return firstReading;
   }
 
+  // Green glow can bring the frame into the crop, or the bezel search can
+  // mistake the outer casing for the display and cut off part of the digits.
+  // Search the original photo for a separate, strongly lit display.
+  const glass = findGreenBoundingBox(imageData, (r, g, b) => isDisplayGreenRgb(r, g, b, 205, 115));
+  const looksLikeDisplay = glass &&
+    glass.regionWidth * glass.regionHeight <= imageArea * 0.45 &&
+    glass.regionWidth >= glass.regionHeight * 1.2 &&
+    glass.regionWidth <= glass.regionHeight * 7;
+  if (looksLikeDisplay) {
+    const retry = await readMeterCrop(canvas, glass, "bright-backlight");
+    if (retry.reading !== null) {
+      return retry;
+    }
+  }
+
+  return firstReading;
+}
+
+async function readMeterCrop(canvas, region, tier) {
+  const { width, height } = canvas;
   const { minX, minY, regionWidth, regionHeight } = region;
   const padX = regionWidth * GREEN_CROP_PADDING_X;
   const padY = regionHeight * GREEN_CROP_PADDING_Y;
@@ -1199,14 +1258,14 @@ async function cropToDisplayRegion(dataUrl) {
     y1: (minY - cropY + regionHeight) * GREEN_CROP_UPSCALE,
   };
 
-  binarizeDisplayCanvas(cropCanvas, contentBox);
+  const strokeImage = binarizeDisplayCanvas(cropCanvas, contentBox);
+  const reading = await recognizeSevenSegmentReading(cropCanvas, contentBox, strokeImage);
 
   return {
-    dataUrl: cropCanvas.toDataURL("image/png"),
+    dataUrl: reading === null ? cropCanvas.toDataURL("image/png") : null,
     cropped: true,
-    tier: usedTierName,
-    canvas: cropCanvas,
-    contentBox,
+    tier,
+    reading,
   };
 }
 
@@ -1233,14 +1292,10 @@ async function runOcr(dataUrl, targetId) {
   }
 
   try {
-    const { dataUrl: displayDataUrl, cropped, tier, canvas: cropCanvas, contentBox } = await cropToDisplayRegion(dataUrl);
-
-    // Try the deterministic seven-segment decoder first: it's instant (no
-    // model to load) and, unlike Tesseract, was built for exactly this
-    // glyph shape. Only fall back to Tesseract if it can't produce a
-    // confident full reading (e.g. a non-seven-segment display, or a crop
-    // that clipped a digit).
-    const segmentReading = cropCanvas ? await recognizeSevenSegmentReading(cropCanvas, contentBox) : null;
+    // Prefer the stroke detector on seven-segment displays. If it cannot
+    // read the whole row, try the digit model before using Tesseract.
+    const { dataUrl: displayDataUrl, cropped, tier, reading: segmentReading = null } =
+      await readMeterDisplay(dataUrl);
 
     let reading = segmentReading;
     let text = "";
@@ -1656,45 +1711,290 @@ function fitInvoiceToViewport() {
   invoice.style.marginRight = "0";
 }
 
-let pendingCanvas = null;
+let pendingInvoice = null;
+const invoiceExportButtons = document.querySelectorAll("[data-invoice-export]");
+const invoicePreviewBody = document.querySelector("#pdfPreviewOverlay .pdf-preview-body");
+const invoicePreviewPage = document.getElementById("invoicePreviewPage");
 
-async function renderInvoiceCanvas() {
-  const invoice = document.getElementById("invoice");
-  const previousTransform = invoice.style.transform;
-  const previousMarginLeft = invoice.style.marginLeft;
-  const previousMarginRight = invoice.style.marginRight;
-  invoice.style.transform = "";
-  invoice.style.marginLeft = "";
-  invoice.style.marginRight = "";
+const invoiceAttachmentsButton = document.getElementById("invoiceAttachmentsButton");
+const invoiceAttachmentsDialog = document.getElementById("invoiceAttachmentsDialog");
+const invoiceAttachmentInput = document.getElementById("invoiceAttachmentInput");
+const invoiceAttachmentList = document.getElementById("invoiceAttachmentList");
+const invoiceAttachmentsStatus = document.getElementById("invoiceAttachmentsStatus");
+const invoicePreviousPage = document.getElementById("invoicePreviousPage");
+const invoiceNextPage = document.getElementById("invoiceNextPage");
+const invoiceAttachmentPage = document.getElementById("invoiceAttachmentPage");
+const invoiceAttachmentCanvas = document.getElementById("invoiceAttachmentCanvas");
+const invoiceAttachmentPageStatus = document.getElementById("invoiceAttachmentPageStatus");
+let attachmentRender = null;
 
-  try {
-    refreshGeneratedAt();
-    renderInvoice();
-    if (document.fonts && document.fonts.ready) {
-      await document.fonts.ready;
+function updateInvoicePageControls(invoice) {
+  const count = invoice.pages.length + 1;
+  document.getElementById("invoicePageControls").hidden = count === 1;
+  invoicePreviewBody.classList.toggle("invoice-preview-paged", count > 1);
+  document.getElementById("invoicePageNumber").textContent = `${invoice.pageIndex + 1} / ${count}`;
+  invoicePreviousPage.disabled = invoice.pageIndex === 0;
+  invoiceNextPage.disabled = invoice.pageIndex === count - 1;
+}
+
+function cancelAttachmentRender() {
+  attachmentRender?.task?.cancel();
+  attachmentRender = null;
+}
+
+function enableInvoicePageSwipes() {
+  let start = null;
+  invoicePreviewBody.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "touch") {
+      start = event.isPrimary && pendingInvoice?.pages.length
+        ? { invoice: pendingInvoice, id: event.pointerId, x: event.clientX, y: event.clientY }
+        : null;
     }
-    return await html2canvas(invoice, {
-      scale: 2,
-      useCORS: true,
-      backgroundColor: "#ffffff",
-      ignoreElements: (el) => el.id === "copyUpiBtn",
-    });
-  } finally {
-    invoice.style.transform = previousTransform;
-    invoice.style.marginLeft = previousMarginLeft;
-    invoice.style.marginRight = previousMarginRight;
+  });
+  invoicePreviewBody.addEventListener("pointercancel", (event) => {
+    if (start?.id === event.pointerId) {
+      start = null;
+    }
+  });
+  invoicePreviewBody.addEventListener("pointerup", (event) => {
+    if (!start || start.id !== event.pointerId) {
+      return;
+    }
+    const { invoice, x, y } = start;
+    start = null;
+    const horizontal = event.clientX - x;
+    const vertical = event.clientY - y;
+    if (pendingInvoice === invoice && Math.abs(horizontal) >= 48 && Math.abs(horizontal) > 1.5 * Math.abs(vertical)) {
+      showInvoicePage(invoice.pageIndex + (horizontal < 0 ? 1 : -1));
+    }
+  });
+}
+
+function slideInInvoicePage(page, direction) {
+  if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    page.animate([
+      { transform: `translateX(${direction * 12}px)`, opacity: 0.7 },
+      { transform: "translateX(0)", opacity: 1 },
+    ], { duration: 150, easing: "ease-out" });
   }
 }
 
-async function buildAndSharePdf(canvas) {
-  const imgData = canvas.toDataURL("image/jpeg", 0.92);
+async function showInvoicePage(pageIndex) {
+  const invoice = pendingInvoice;
+  if (!invoice || pageIndex < 0 || pageIndex > invoice.pages.length || pageIndex === invoice.pageIndex) {
+    return;
+  }
 
+  if (invoice.pageIndex === 0) {
+    invoice.scrollTop = invoicePreviewBody.scrollTop;
+    const { paddingTop, paddingBottom } = getComputedStyle(invoicePreviewBody);
+    invoiceAttachmentPage.style.minHeight = `${invoicePreviewBody.clientHeight - parseFloat(paddingTop) - parseFloat(paddingBottom)}px`;
+  }
+  cancelAttachmentRender();
+  const direction = Math.sign(pageIndex - invoice.pageIndex);
+  invoice.pageIndex = pageIndex;
+  updateInvoicePageControls(invoice);
+
+  invoicePreviewPage.classList.toggle("invoice-page-away", pageIndex !== 0);
+  invoiceAttachmentPage.hidden = pageIndex === 0;
+  invoiceAttachmentCanvas.replaceChildren();
+  invoicePreviewBody.scrollTop = pageIndex === 0 ? invoice.scrollTop : 0;
+
+  if (pageIndex === 0) {
+    slideInInvoicePage(invoicePreviewPage, direction);
+    return;
+  }
+
+  const { attachment, pageNumber } = invoice.pages[pageIndex - 1];
+  const render = {};
+  attachmentRender = render;
+  invoiceAttachmentPageStatus.textContent = "Loading page…";
+
+  try {
+    const page = await getInvoiceAttachmentPage(attachment, pageNumber);
+    if (!page || attachmentRender !== render) {
+      return;
+    }
+
+    const base = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({
+      scale: Math.min(2, invoiceAttachmentCanvas.clientWidth * Math.min(devicePixelRatio, 2) / base.width),
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", `${attachment.file.name}, page ${pageNumber}`);
+    render.task = page.render({ canvas, viewport });
+    await render.task.promise;
+
+    if (attachmentRender === render) {
+      invoiceAttachmentPageStatus.textContent = "";
+      invoiceAttachmentCanvas.replaceChildren(canvas);
+      slideInInvoicePage(canvas, direction);
+    }
+  } catch (error) {
+    if (attachmentRender === render) {
+      console.error("Could not render PDF attachment", error);
+      invoiceAttachmentPageStatus.textContent = "This PDF page couldn’t be previewed.";
+    }
+  }
+}
+
+function refreshInvoiceAttachments(invoice) {
+  invoice.pages = invoice.attachments.flatMap((attachment) => (
+    attachment.pdf?.getPageIndices().map((index) => ({ attachment, pageNumber: index + 1 })) || []
+  ));
+  updateInvoicePageControls(invoice);
+
+  const count = invoice.attachments.length;
+  invoiceAttachmentsButton.textContent = count ? `Attach (${count})` : "Attach";
+  invoiceAttachmentList.replaceChildren(...invoice.attachments.map((attachment) => {
+    const item = document.createElement("li");
+    const name = document.createElement("span");
+    name.textContent = attachment.file.name;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "secondary-btn";
+    remove.textContent = "Remove";
+    remove.setAttribute("aria-label", `Remove ${attachment.file.name}`);
+    remove.addEventListener("click", () => {
+      showInvoicePage(0);
+      releaseInvoiceAttachment(attachment);
+      invoice.attachments = invoice.attachments.filter((entry) => entry !== attachment);
+      refreshInvoiceAttachments(invoice);
+    });
+    item.append(name, remove);
+    return item;
+  }));
+}
+
+async function addInvoiceAttachments() {
+  const invoice = pendingInvoice;
+  const files = Array.from(invoiceAttachmentInput.files);
+  invoiceAttachmentInput.value = "";
+  if (!invoice || !files.length) {
+    return;
+  }
+
+  const addButton = document.getElementById("invoiceAddFiles");
+  const doneButton = document.getElementById("invoiceAttachmentsDone");
+  addButton.disabled = true;
+  doneButton.disabled = true;
+  invoiceAttachmentsStatus.textContent = "Opening files…";
+  const rejected = [];
+
+  try {
+    for (const file of files) {
+      const alreadyAdded = invoice.attachments.some(({ file: added }) => (
+        added.name === file.name && added.size === file.size && added.lastModified === file.lastModified
+      ));
+      if (alreadyAdded) {
+        continue;
+      }
+      try {
+        invoice.attachments.push(await readInvoiceAttachment(file));
+      } catch {
+        rejected.push(file.name);
+      }
+    }
+    refreshInvoiceAttachments(invoice);
+    invoiceAttachmentsStatus.textContent = rejected.length
+      ? `Couldn’t add ${rejected.join(", ")}. Choose an unlocked PDF or a photo.`
+      : "";
+  } finally {
+    addButton.disabled = false;
+    doneButton.disabled = false;
+  }
+}
+
+function fitInvoicePreview() {
+  if (pendingInvoice) {
+    // Zoom also scales the layout bounds, so scrolling follows the visible page.
+    const scale = Math.min(1, invoicePreviewPage.clientWidth / pendingInvoice.width);
+    pendingInvoice.article.style.zoom = scale;
+  }
+}
+
+const INVOICE_EXPORT_SCALE = 1.75;
+const invoiceImageFrames = ".image-placeholder, .qr-placeholder, .signature-placeholder";
+
+function drawInvoicePhoto(photo, canvas) {
+  const width = canvas.width;
+  const height = canvas.height;
+  const context = canvas.getContext("2d");
+  if (getComputedStyle(photo).objectFit === "contain") {
+    const scale = Math.min(width / photo.naturalWidth, height / photo.naturalHeight);
+    const photoWidth = photo.naturalWidth * scale;
+    const photoHeight = photo.naturalHeight * scale;
+    context.drawImage(photo, (width - photoWidth) / 2, (height - photoHeight) / 2, photoWidth, photoHeight);
+    return;
+  }
+
+  const scale = Math.max(width / photo.naturalWidth, height / photo.naturalHeight);
+  const cropWidth = width / scale;
+  const cropHeight = height / scale;
+  context.drawImage(photo, (photo.naturalWidth - cropWidth) / 2, (photo.naturalHeight - cropHeight) / 2,
+    cropWidth, cropHeight, 0, 0, width, height);
+}
+
+async function renderInvoiceCanvas(invoice) {
+  const photos = Array.from(invoice.querySelectorAll(invoiceImageFrames), (frame) => frame.querySelector("img"));
+  const logo = invoice.querySelector(".invoice-logo-badge img");
+  await Promise.all([...photos, logo]
+    .filter((image) => image && !image.complete)
+    .map((image) => image.decode().catch(() => {})));
+
+  return html2canvas(invoice, {
+    scale: INVOICE_EXPORT_SCALE,
+    useCORS: true,
+    logging: false,
+    backgroundColor: getComputedStyle(invoice).backgroundColor,
+    ignoreElements: (element) => (
+      (element.parentElement === document.body && !element.contains(invoice))
+      || (element.tagName === "LINK" && element.rel === "preload")
+      || element === invoiceAttachmentPage
+      || element === logo
+      || photos.includes(element)
+    ),
+    onclone: (clonedDocument, clonedInvoice) => {
+      clonedInvoice.parentElement.classList.remove("invoice-page-away");
+      clonedInvoice.style.zoom = "1";
+
+      if (logo?.naturalWidth) {
+        const canvas = clonedDocument.createElement("canvas");
+        const { width, height, margin } = getComputedStyle(logo);
+        Object.assign(canvas.style, { display: "block", width, height, margin });
+        canvas.width = Math.round(logo.offsetWidth * INVOICE_EXPORT_SCALE);
+        canvas.height = Math.round(logo.offsetHeight * INVOICE_EXPORT_SCALE);
+        canvas.getContext("2d").drawImage(logo, 0, 0, canvas.width, canvas.height);
+        clonedInvoice.querySelector(".invoice-logo-badge").append(canvas);
+      }
+
+      // Draw each decoded photo directly into its export frame to avoid
+      // passing the original full-resolution data URL through the renderer.
+      const frames = clonedInvoice.querySelectorAll(invoiceImageFrames);
+      photos.forEach((photo, index) => {
+        if (!photo?.naturalWidth) {
+          return;
+        }
+
+        const canvas = clonedDocument.createElement("canvas");
+        canvas.style.cssText = "display: block; width: 100%; height: 100%";
+        frames[index].append(canvas);
+        canvas.width = Math.round(canvas.offsetWidth * INVOICE_EXPORT_SCALE);
+        canvas.height = Math.round(canvas.offsetHeight * INVOICE_EXPORT_SCALE);
+        drawInvoicePhoto(photo, canvas);
+      });
+    },
+  });
+}
+
+function buildInvoicePdf(jpegBytes, width, height) {
   // Size the page to the invoice's own aspect ratio (long edge fixed at
   // A4's 297mm) instead of forcing it into a fixed A4 box, which left
-  // gaps on the sides whenever the captured content's proportions
-  // (variable now that photo boxes match each photo's own aspect ratio)
-  // didn't match A4 landscape exactly.
-  const aspect = canvas.width / canvas.height;
+  // gaps on the sides whenever the invoice's proportions differed from A4 landscape.
+  const aspect = width / height;
   const isLandscape = aspect >= 1;
   const longEdgeMm = 297;
   const pageWidth = isLandscape ? longEdgeMm : longEdgeMm * aspect;
@@ -1706,59 +2006,203 @@ async function buildAndSharePdf(canvas) {
     format: [pageWidth, pageHeight],
   });
 
-  pdf.addImage(imgData, "JPEG", 0, 0, pageWidth, pageHeight);
-
-  const room = document.getElementById("room").value || "invoice";
-  const month = document.getElementById("billingMonth").value || "";
-  const fileName = `${room}-${month}`.trim().replace(/\s+/g, "-").replace(/[^a-zA-Z0-9-]/g, "") + ".pdf";
-
-  if (Capacitor.isNativePlatform()) {
-    const base64 = pdf.output("datauristring").split(",")[1];
-    await Filesystem.writeFile({ path: fileName, data: base64, directory: Directory.Cache });
-    const { uri } = await Filesystem.getUri({ path: fileName, directory: Directory.Cache });
-    await Share.share({ title: "Rent Invoice", url: uri });
-  } else {
-    pdf.save(fileName);
-  }
+  pdf.addImage(jpegBytes, "JPEG", 0, 0, pageWidth, pageHeight);
+  return pdf.output("blob");
 }
 
-async function openPdfPreview() {
-  const printBtn = document.getElementById("printBtn");
-  printBtn.disabled = true;
-  printBtn.textContent = "Generating…";
+function invoiceFileStem() {
+  const room = document.getElementById("room").value.trim();
+  const month = document.getElementById("billingMonth").value.trim();
+  const stem = [room, month].filter(Boolean).join("-").replace(/\s+/g, "-").replace(/[^a-zA-Z0-9-]/g, "");
+  return stem.replace(/^-+|-+$/g, "") || "invoice";
+}
 
-  try {
-    pendingCanvas = await renderInvoiceCanvas();
-    document.getElementById("pdfPreviewImage").src = pendingCanvas.toDataURL("image/jpeg", 0.92);
-    document.getElementById("pdfPreviewOverlay").hidden = false;
-  } catch (error) {
-    console.error("Failed to render invoice preview", error);
-  } finally {
-    printBtn.disabled = false;
-    printBtn.textContent = "Preview PDF";
+async function prepareInvoiceImage(article) {
+  const canvas = await renderInvoiceCanvas(article);
+  const base64 = canvas.toDataURL("image/jpeg", 0.92).split(",")[1];
+  const binary = atob(base64);
+  const jpegBytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    jpegBytes[i] = binary.charCodeAt(i);
   }
+  return { jpegBytes, width: canvas.width, height: canvas.height };
+}
+
+function preparedInvoiceImage(invoice) {
+  invoice.imagePromise ??= prepareInvoiceImage(invoice.article).catch((error) => {
+    invoice.imagePromise = null;
+    throw error;
+  });
+  return invoice.imagePromise;
+}
+
+async function buildInvoiceFiles(invoice, format) {
+  const { jpegBytes, width, height } = await preparedInvoiceImage(invoice);
+  const files = [];
+  if (format === "jpg" || format === "both") {
+    files.push(new File([jpegBytes], `${invoice.fileStem}.jpg`, { type: "image/jpeg" }));
+  }
+  if (format === "pdf" || format === "both") {
+    const invoicePdf = buildInvoicePdf(jpegBytes, width, height);
+    const pdfs = invoice.attachments.filter((attachment) => attachment.pdf);
+    const pdf = pdfs.length ? await appendInvoicePdfs(invoicePdf, pdfs) : invoicePdf;
+    files.push(new File([pdf], `${invoice.fileStem}.pdf`, { type: "application/pdf" }));
+  }
+  for (const attachment of invoice.attachments) {
+    if (format === "jpg" || !attachment.pdf) {
+      files.push(attachment.file);
+    }
+  }
+  return files;
+}
+
+async function shareNativeInvoice(files) {
+  const folder = `invoice-exports/${Date.now()}`;
+  const uris = [];
+
+  for (const [index, file] of files.entries()) {
+    const data = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(",")[1]);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+    const { uri } = await Filesystem.writeFile({
+      path: `${folder}/${index}/${file.name.replace(/[\\/]/g, "_")}`,
+      data,
+      directory: Directory.Cache,
+      recursive: true,
+    });
+    uris.push(uri);
+  }
+
+  await Share.share({ title: "Rent Invoice", files: uris });
+}
+
+function invoiceDownloadLink(file) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(file);
+  link.download = file.name;
+  link.textContent = file.name;
+  return link;
+}
+
+function clearInvoiceDownloads() {
+  const links = document.getElementById("invoiceDownloadLinks");
+  for (const link of links.children) {
+    URL.revokeObjectURL(link.href);
+  }
+  links.replaceChildren();
+}
+
+function openPdfPreview() {
+  if (pendingInvoice) {
+    return;
+  }
+
+  const invoice = document.getElementById("invoice");
+  refreshGeneratedAt();
+  renderInvoice();
+
+  const article = invoice.cloneNode(true);
+  article.removeAttribute("id");
+  article.removeAttribute("style");
+  article.querySelector("#copyUpiBtn").remove();
+  article.querySelectorAll("[id], [data-out], .neon-highlight").forEach((node) => {
+    node.removeAttribute("id");
+    node.removeAttribute("data-out");
+    node.classList.remove("neon-highlight");
+  });
+  pendingInvoice = {
+    article,
+    width: invoice.offsetWidth,
+    fileStem: invoiceFileStem(),
+    attachments: [],
+    pages: [],
+    pageIndex: 0,
+    scrollTop: 0,
+  };
+  refreshInvoiceAttachments(pendingInvoice);
+
+  const overlay = document.getElementById("pdfPreviewOverlay");
+  invoicePreviewPage.replaceChildren(article);
+  overlay.hidden = false;
+  fitInvoicePreview();
+  invoicePreviewBody.scrollTop = 0;
+
+  // Give the preview a frame to paint before preparing the share image.
+  const invoiceToPrepare = pendingInvoice;
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      if (pendingInvoice === invoiceToPrepare) {
+        // A failed background attempt can be retried when the user taps Share.
+        preparedInvoiceImage(invoiceToPrepare).catch(() => {});
+      }
+    });
+  });
 }
 
 function closePdfPreview() {
   document.getElementById("pdfPreviewOverlay").hidden = true;
+  if (invoiceAttachmentsDialog.open) {
+    invoiceAttachmentsDialog.close();
+  }
+  cancelAttachmentRender();
+  pendingInvoice?.attachments.forEach(releaseInvoiceAttachment);
+  invoiceAttachmentPage.hidden = true;
+  invoiceAttachmentCanvas.replaceChildren();
+  invoiceAttachmentPageStatus.textContent = "";
+  invoicePreviewPage.classList.remove("invoice-page-away");
+  invoicePreviewPage.replaceChildren();
+  document.getElementById("invoiceExportStatus").textContent = "";
+  clearInvoiceDownloads();
+  pendingInvoice = null;
 }
 
-async function confirmPdfExport() {
-  if (!pendingCanvas) {
+async function exportInvoice(event) {
+  if (!pendingInvoice) {
     return;
   }
-  const confirmBtn = document.getElementById("pdfPreviewConfirm");
-  confirmBtn.disabled = true;
-  confirmBtn.textContent = "Saving…";
+
+  const button = event.currentTarget;
+  const closeButton = document.getElementById("pdfPreviewClose");
+  const status = document.getElementById("invoiceExportStatus");
+  const originalText = button.textContent;
+  invoiceExportButtons.forEach((option) => { option.disabled = true; });
+  closeButton.disabled = true;
+  invoiceAttachmentsButton.disabled = true;
+  button.textContent = "Preparing…";
+  status.textContent = "";
+  clearInvoiceDownloads();
 
   try {
-    await buildAndSharePdf(pendingCanvas);
+    const files = await buildInvoiceFiles(pendingInvoice, button.dataset.invoiceExport);
+    if (Capacitor.isNativePlatform()) {
+      await shareNativeInvoice(files);
+    } else if (navigator.share && navigator.canShare?.({ files })) {
+      await navigator.share({ title: "Rent Invoice", files });
+    } else if (files.length === 1) {
+      const link = invoiceDownloadLink(files[0]);
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
+    } else {
+      document.getElementById("invoiceDownloadLinks").append(...files.map(invoiceDownloadLink));
+      status.textContent = "Download each invoice file below.";
+      return;
+    }
     closePdfPreview();
   } catch (error) {
-    console.error("PDF export failed", error);
+    if (error?.name !== "AbortError" && error?.message !== "Share canceled") {
+      console.error("Invoice export failed", error);
+      status.textContent = "Couldn't export the invoice. Try again.";
+    }
   } finally {
-    confirmBtn.disabled = false;
-    confirmBtn.textContent = "Save / Share PDF";
+    invoiceExportButtons.forEach((option) => { option.disabled = false; });
+    closeButton.disabled = false;
+    invoiceAttachmentsButton.disabled = false;
+    button.textContent = originalText;
   }
 }
 
@@ -1835,10 +2279,25 @@ async function init() {
   images.forEach(attachImageCapture);
 
   document.getElementById("printBtn").addEventListener("click", openPdfPreview);
+  new ResizeObserver(fitInvoicePreview).observe(invoicePreviewPage);
   document.getElementById("refreshBtn").addEventListener("click", resetForNewInvoice);
   document.getElementById("pdfPreviewClose").addEventListener("click", closePdfPreview);
-  document.getElementById("pdfPreviewConfirm").addEventListener("click", confirmPdfExport);
+  invoiceExportButtons.forEach((button) => button.addEventListener("click", exportInvoice));
   document.getElementById("pdfPreviewPayBtn").addEventListener("click", payWithUpi);
+  invoiceAttachmentsButton.addEventListener("click", () => {
+    invoiceAttachmentsStatus.textContent = "";
+    invoiceAttachmentsDialog.showModal();
+  });
+  const doneButton = document.getElementById("invoiceAttachmentsDone");
+  doneButton.addEventListener("click", () => invoiceAttachmentsDialog.close());
+  invoiceAttachmentsDialog.addEventListener("cancel", (event) => {
+    if (doneButton.disabled) event.preventDefault();
+  });
+  document.getElementById("invoiceAddFiles").addEventListener("click", () => invoiceAttachmentInput.click());
+  invoiceAttachmentInput.addEventListener("change", addInvoiceAttachments);
+  invoicePreviousPage.addEventListener("click", () => showInvoicePage(pendingInvoice.pageIndex - 1));
+  invoiceNextPage.addEventListener("click", () => showInvoicePage(pendingInvoice.pageIndex + 1));
+  enableInvoicePageSwipes();
   document.getElementById("copyUpiBtn").addEventListener("click", copyUpiId);
   document.getElementById("ocrDebugClose").addEventListener("click", closeOcrDebugImage);
 
